@@ -53,8 +53,9 @@ def _fmt_status(st: PrintStatus) -> str:
 class Workflow:
     def __init__(self, cfg: Config, request: str, run_dir: Path | None = None, images: list[Path] | None = None,
                  slack: slack_mod.Slack | None = None, requester: str | None = None, on_phase=None,
-                 should_stop=None):
-        """should_stop(): True once the job was cancelled in Slack (checked before designing/asking)."""
+                 should_stop=None, models: list[Path] | None = None):
+        """should_stop(): True once the job was cancelled in Slack (checked before designing/asking).
+        models: uploaded STL/3MF/OBJ files: version 1 prints them as they are (no AI design)."""
         self.cfg = cfg
         self.request = request
         self.run_dir = run_dir or cfg.runs_dir / time.strftime("%Y%m%d-%H%M%S")
@@ -79,6 +80,7 @@ class Workflow:
         self.pool = ThreadPoolExecutor(max_workers=1)
 
         self.reference_images = design.prepare_images(images or [], self.run_dir / "reference")
+        self.models = list(models or [])
 
     # ------------------------------------------------------------------ setup
     def preflight(self) -> None:
@@ -103,7 +105,7 @@ class Workflow:
                 camera.snapshot(self.snapshot_url, self.run_dir / "snapshots", "preflight")
             except Exception as e:
                 problems.append(f"Camera snapshot failed ({self.snapshot_url}): {e}")
-        for binary in (self.cfg.openscad_bin, self.cfg.slicer_bin):
+        for binary in (self.cfg.openscad_bin, self.cfg.slicer_bin) + ((self.cfg.blender_bin,) if self.cfg.blender_bin else ()):
             if not shutil.which(binary) and not Path(binary).exists():
                 problems.append(f"Not found: {binary}")
         try:
@@ -175,21 +177,45 @@ class Workflow:
                 shutil.copy(scad, dest)
                 stl, preview = design.render(self.cfg.openscad_bin, dest)
                 d = design.Design(dest, stl, preview, f"User-supplied model {scad.name}", [])
+            elif self.models and version == 1:
+                d = design.from_uploads(self.models, self.run_dir, self.cfg.openscad_bin)
             else:
                 print(f"Asking Claude for design v{version}...")
                 d = design.generate(self.request, self.run_dir, self.cfg.claude_model, self.cfg.claude_effort,
                                     self.cfg.openscad_bin, previous, feedback, version,
-                                    images=self.reference_images, previous_preview=previous_preview)
-            self.log.log("design_generated", version=version, scad=d.scad, summary=d.summary,
-                         reference_images=[p.name for p in self.reference_images])
+                                    images=self.reference_images, previous_preview=previous_preview,
+                                    blender_bin=self.cfg.blender_bin or None,
+                                    backend=None if self.cfg.design_backend == "auto" else self.cfg.design_backend,
+                                    review_rounds=self.cfg.design_review_rounds,
+                                    polish_rounds=self.cfg.design_polish_rounds)
+            self.log.log("design_generated", version=version, scad=d.scad, summary=d.summary, backend=d.backend,
+                         review_fixed=d.review_notes, reference_images=[p.name for p in self.reference_images])
             plan = Plan(d.scad, d.stl, d.preview)
-            self.slice(plan, f"v{version}")
+            try:
+                self.slice(plan, f"v{version}")
+            except slicer.SliceError as e:  # e.g. an upload too big for the bed: let them revise it
+                self.log.log("slice_failed", version=version, error=str(e)[-500:])
+                self.set_phase("awaiting_approval")
+                ans = self.approver.ask(
+                    (f"<@{self.requester}> " if self.requester else "")
+                    + f"*Design v{version}* for: _{self.request}_\n{d.summary}\n"
+                    + "".join(f"• {a}\n" for a in d.assumptions)
+                    + f":warning: The slicer couldn't slice it, so it can't be printed like this:\n```{str(e)[-600:]}```",
+                    {"revise": "change it, e.g. `revise scale it to 50%`", "abort": "stop the workflow"},
+                    images=[p for p in (d.preview,) if p])
+                if ans.choice == "abort":
+                    raise Abort("rejected at design approval")
+                self.add_reference_images(ans.files)
+                previous, feedback, version = d.scad.read_text(), ans.comment or "Make it printable.", version + 1
+                previous_preview = d.preview
+                continue
 
             bed = self.bed_snap("bed-before-print", plan)
             self.set_phase("awaiting_approval")
             question = (
                 (f"<@{self.requester}> " if self.requester else "")
-                + f"*Design v{version}* for: _{self.request}_\n{d.summary}\n"
+                + f"*Design v{version}* for: _{self.request}_"
+                + (" (sculpted in Blender)" if d.backend == "blender" else "") + f"\n{d.summary}\n"
                 + ("Assumptions:\n" + "\n".join(f"• {a}" for a in d.assumptions) + "\n" if d.assumptions else "")
                 + f"Slicer estimate: {plan.stats or 'n/a'}\n"
                 + f"Files: `{d.scad}`, `{plan.gcode}`\n"
@@ -379,6 +405,8 @@ class Workflow:
         scad_code = plan.scad.read_text()
         proposal = fixer.propose(self.cfg.claude_model, self.cfg.claude_effort, snap, det_text, status_text,
                                  scad_code, self.base_settings, plan.overrides, history, self.cfg.printer_notes)
+        if plan.scad.suffix == ".py":  # Blender design: the fixer only writes OpenSCAD, so settings-only fixes
+            proposal.new_scad_code = None  # (shape changes go through `revise`)
         fix = fixer.review(proposal, scad_code, self.base_settings, plan.overrides)
         tag = f"fix{len(self.history)}-{int(time.time())}"
         note = ""

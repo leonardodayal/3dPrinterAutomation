@@ -32,6 +32,23 @@ channel (`REQUEST_CHANNEL_ID`) starting with `print`:
 Attach photos or sketches to the request (or post just `print` with a photo) and Claude designs from them,
 using any measurements written in them. Images posted later in the thread are used by the next `revise …`.
 
+**Two design tools.** Claude picks one per request: **OpenSCAD** for mechanical parts defined by dimensions
+and fits (cases, brackets, tags), **Blender** for organic shapes (figurines, animals, toys). "use blender" /
+"use openscad" in the request overrides it (`DESIGN_BACKEND` forces one). For Blender, Claude writes a script
+that shapes the model with subdivision surfaces, skin modifiers, metaballs and curves; `blender_harness.py` then
+merges everything into one watertight solid (voxel remesh), scales it to the requested size (e.g. "no wider than
+1.5 inches"), cuts a flat base and exports the STL. Before anyone sees a design, Claude looks at four rendered
+views (front, side, top, angled) and fixes what doesn't match the request, up to `DESIGN_REVIEW_ROUNDS` times
+(2 recommended; each round is one more Claude call). Failure fixes for Blender designs change settings only;
+shape changes go through `revise`. Blender 5 dropped Intel Macs, so an Intel host uses Blender 4.5 LTS.
+
+Attach a **3D file** (STL, 3MF or OBJ) instead and it's printed as it is: no AI design. printloop wraps it in a
+small OpenSCAD file that imports the mesh and rests it on the bed (several files go side by side), and the
+approval post shows its size, with a hint if it looks like inches or is too big for the bed. `revise …` still
+works: Claude changes the wrapper (scale, rotate, mirror, add or cut simple shapes) but can't edit the mesh
+itself. 3MF files only give their geometry; their own print settings are ignored. If a design can't be sliced
+(e.g. too big), the thread only offers `revise` or `abort`. Locally: `printloop run --model part.stl "part"`.
+
 Each request gets a thread. The design preview, the approval, progress, failure alerts and the finish photo all go
 there. Requests queue up because there's one printer. A new design prints only after **both** the requester and one
 of `APPROVER_USER_IDS` reply `approve` (or react ✅ / 👍 on the approval message); an approver who requested a part
@@ -120,6 +137,21 @@ almost nothing. See `printloop/bedview.py`.
 - Tune both with someone watching the printer: `python -m printloop bed-view --z 60 --park 219,0` moves the bed and
   saves a snapshot path; `bed-view --lower` lowers it again.
 
+## Printer power (smart plug)
+
+The K1C's mainboard and power-supply fans run whenever it's on; Klipper can't switch them off (every fan it
+controls is at 0 when idle). So with a smart plug (`PRINTER_POWER=shelly`, `SHELLY_URL=http://<plug ip>`,
+see `printloop/power.py`), `printloop serve` keeps the printer off when nobody needs it:
+
+- a job switches the plug on before preflight and waits for Klipper (`POWER_BOOT_TIMEOUT_SECONDS`, 300);
+- it switches off after `POWER_OFF_IDLE_MINUTES` (15) with no job queued or running, nothing printing or paused,
+  no heater targets and the nozzle below `POWER_OFF_MAX_NOZZLE_C` (50 °C, so the hotend fan has cooled it);
+- in the channel, anyone can post `power on` (e.g. to print from the touchscreen), an approver `power off`
+  (same safety checks), and `power` shows the state. On the host: `printloop power [on|off]`.
+
+Without `PRINTER_POWER`, none of this happens and `power` messages are ignored. In the plug's own settings, set
+"power on default" to off or "restore last state", never "on".
+
 ## Prints started outside the workflow
 
 The workflow never starts a job while the printer is busy, including prints started from the touchscreen
@@ -142,9 +174,11 @@ printer is free and the bed is clear.
 |---|---|
 | `printloop/workflow.py` | the state machine |
 | `printloop/claude.py` | runs `claude -p` with a JSON schema on your subscription |
-| `printloop/design.py` | Claude → OpenSCAD → STL/preview, with render-error retry |
+| `printloop/design.py` | Claude → OpenSCAD or Blender → STL/preview, render-error retry, self-review of rendered views |
+| `printloop/blender_harness.py` | runs inside Blender: Claude's script → one watertight, scaled, flat-based STL |
 | `printloop/fixer.py` | Claude failure diagnosis → settings/model diff |
 | `printloop/detectors.py` | Obico ML client, K1C stub, dual rule |
+| `printloop/power.py` | smart plug (Shelly): printer only on while needed |
 | `printloop/moonraker.py`, `camera.py`, `slack.py`, `slicer.py`, `approval.py` | integrations |
 | `tests/` | unit tests + full-loop simulation with a fake printer (`pytest`) |
 
@@ -152,4 +186,4 @@ printer is free and the bed is clear.
 
 - Wire up `K1CBuiltinDetector.check()` once we know where its events can be read.
 - Pick the camera position (first layers vs. spool).
-- CadQuery/Blender design backends are not implemented. OpenSCAD only for now.
+- CadQuery is not implemented (OpenSCAD and Blender are).

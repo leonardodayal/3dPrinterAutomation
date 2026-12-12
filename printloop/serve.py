@@ -27,8 +27,9 @@ import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
 
+from . import power as power_mod
 from . import slack as slack_mod
-from .slack import image_files
+from .slack import image_files, model_files
 from .config import Config
 from .moonraker import Moonraker
 from .workflow import Workflow
@@ -38,9 +39,12 @@ STATUS_RE = re.compile(r"^\s*(status|eta)\b|how long", re.IGNORECASE)
 CHANNEL_STATUS_RE = re.compile(r"^\s*(?:<@\w+>\s*)?(status|queue|eta)\s*[?!.]*\s*$", re.IGNORECASE)
 QUEUE_RE = re.compile(r"^\s*queue\b", re.IGNORECASE)
 CANCEL_RE = re.compile(r"^\s*(cancel|abort)\b", re.IGNORECASE)
+POWER_RE = re.compile(r"^\s*(?:<@\w+>\s*)?power(?:\s+(?P<cmd>on|off))?\s*[?!.]*\s*$", re.IGNORECASE)
 IMAGE_ONLY_REQUEST = "the part shown in the attached image(s)"
+MODEL_ONLY_REQUEST = "the attached 3D model"
 HELP = ("Post a new message here starting with `print`, e.g. `print: a cable clip for a 6 mm cable`. "
-        "Attach photos or sketches if they help (measurements in them are used). "
+        "Attach photos or sketches if they help (measurements in them are used), "
+        "or a 3D file (STL, 3MF, OBJ) to print it as it is. "
         "I'll design it, ask you and an approver to `approve` it in the thread, print it and report back. "
         "Post `status` any time to see the printer and the queue; reply `cancel` in your request's thread to drop it.")
 PHASE_TEXT = {
@@ -64,14 +68,15 @@ class Job:
     phase: str = "queued"
     seen_ts: str = ""  # newest thread reply already looked at for `status`
     files: list = field(default_factory=list)  # images attached to the request (Slack file dicts)
+    models: list = field(default_factory=list)  # 3D files (STL/3MF/OBJ) attached to the request
     cancelled: bool = False
 
 
-def parse_request(text: str, has_images: bool = False) -> str | None:
+def parse_request(text: str, has_images: bool = False, has_models: bool = False) -> str | None:
     m = REQUEST_RE.match(text or "")
     if not m:
-        if has_images and re.match(r"^\s*(?:<@\w+>\s*)?print\b[\s:,.!-]*$", text or "", re.IGNORECASE):
-            return IMAGE_ONLY_REQUEST  # `print` + a photo
+        if (has_images or has_models) and re.match(r"^\s*(?:<@\w+>\s*)?print\b[\s:,.!-]*$", text or "", re.IGNORECASE):
+            return MODEL_ONLY_REQUEST if has_models else IMAGE_ONLY_REQUEST  # `print` + a file
         return None
     what = m.group("what").strip()
     return what if len(what) >= 3 else None
@@ -79,7 +84,7 @@ def parse_request(text: str, has_images: bool = False) -> str | None:
 
 class Server:
     def __init__(self, cfg: Config, slack: slack_mod.Slack | None = None, printer: Moonraker | None = None,
-                 workflow_factory=Workflow):
+                 workflow_factory=Workflow, plug: power_mod.Plug | None = None, clock=time.monotonic):
         if not cfg.request_channel_id:
             raise SystemExit("Set REQUEST_CHANNEL_ID (the shared Slack channel id) in .env")
         if cfg.approval_backend != "slack":
@@ -88,6 +93,9 @@ class Server:
         self.slack = slack or slack_mod.from_config(cfg, cfg.request_channel_id)
         self.printer = printer or Moonraker(cfg.moonraker_url, cfg.moonraker_api_key, web_url=cfg.moonraker_web_url)
         self.workflow_factory = workflow_factory
+        self.plug = plug or power_mod.from_config(cfg)
+        self.clock = clock
+        self.idle_since: float | None = None  # when the printer last became safe to switch off
         self.state_path = cfg.runs_dir / "serve_state.json"
         self.queue: deque[Job] = deque()
         self.current: Job | None = None
@@ -141,25 +149,33 @@ class Server:
             self.last_ts = max(self.last_ts, msg["ts"], key=float)
             if self.slack.is_own(msg):
                 continue
-            text, images = msg.get("text", ""), image_files(msg)
+            text, images, models = msg.get("text", ""), image_files(msg), model_files(msg)
             if CHANNEL_STATUS_RE.match(text):
                 self._post_safe(msg["ts"], self._overview_text())
                 continue
-            what = parse_request(text, bool(images))
+            if (pm := POWER_RE.match(text)) and self.plug.enabled:
+                self._post_safe(msg["ts"], self._power_command((pm.group("cmd") or "").lower(), msg.get("user", "")))
+                continue
+            what = parse_request(text, bool(images), bool(models))
             if what is None:
                 if re.match(r"^\s*print\b", text, re.I):
                     self.slack.post(HELP, thread_ts=msg["ts"])
                 continue
-            job = Job(msg["ts"], msg.get("user", ""), what, seen_ts=msg["ts"], files=images)
+            job = Job(msg["ts"], msg.get("user", ""), what, seen_ts=msg["ts"], files=images, models=models)
             with self.lock:
                 self.queue.append(job)
                 ahead = len(self.queue) - 1 + (1 if self.current else 0)
             pics = f" (+{len(images)} image{'s' if len(images) != 1 else ''})" if images else ""
-            if images and not self.slack.can_download:
-                pics += ". I can't read images with this Slack setup, so I'll go by the text"
+            if models:
+                pics += f" (+{len(models)} 3D file{'s' if len(models) != 1 else ''})"
+            if (images or models) and not self.slack.can_download:
+                pics += ". I can't read attachments with this Slack setup, so I'll go by the text"
+            start = ("Starting now: I'll prepare a preview of your file and ask for approval in this thread."
+                     if models and self.slack.can_download else
+                     "Starting now: I'll design it and ask for approval in this thread.")
             self.slack.post(
                 f"<@{job.user}> got it: _{what}_{pics}. "
-                + ("Starting now: I'll design it and ask for approval in this thread."
+                + (start
                    if not ahead else f"You're #{ahead + 1} in line; I'll start here when the printer is free.")
                 + " Reply `status` or `cancel` here any time.",
                 thread_ts=job.ts)
@@ -185,25 +201,30 @@ class Server:
         job.phase = phase
         self._save_state()
 
-    def _download_images(self, job: Job, thread: slack_mod.Slack) -> list:
-        if not job.files or not self.slack.can_download:
+    def _download(self, job: Job, files: list, thread: slack_mod.Slack, kind: str = "image", start: int = 1) -> list:
+        if not files or not self.slack.can_download:
             return []
         dest, paths = self.cfg.runs_dir / "incoming" / job.ts, []
-        for i, f in enumerate(job.files, 1):
+        for i, f in enumerate(files, start):
             try:
                 paths.append(self.slack.download(f, dest / slack_mod.local_name(f, i)))
             except Exception as e:
-                thread.post(f":warning: Couldn't read image `{f.get('name')}` ({e}); going on without it.")
+                thread.post(f":warning: Couldn't read {kind} `{f.get('name')}` ({e}); going on without it.")
         return paths
 
     def _run_job(self, job: Job) -> None:
         thread = slack_mod.ThreadSlack(self.slack, job.ts)
         try:
             self._set_phase(job, "waiting_for_printer")
+            self._power_on(thread)
             self._wait_for_printer(thread, job)
             if job.cancelled:
                 return
-            kw = {"images": images} if (images := self._download_images(job, thread)) else {}
+            kw = {}
+            if images := self._download(job, job.files, thread):
+                kw["images"] = images
+            if models := self._download(job, job.models, thread, "3D file", start=len(job.files) + 1):
+                kw["models"] = models
             wf = self.workflow_factory(self.cfg, job.request, slack=thread, requester=job.user,
                                        on_phase=lambda p: self._set_phase(job, p),
                                        should_stop=lambda: job.cancelled, **kw)
@@ -219,7 +240,95 @@ class Server:
         try:
             return self.printer.busy_reason()
         except Exception as e:  # printer offline / host off its network: wait instead of failing the job
+            if self._plug_is_on() is False:
+                return "switched off (smart plug); it switches on for the next job"
             return f"can't reach it from this computer: {str(e)[:120]}"
+
+    # --- smart plug (printloop/power.py) -------------------------------------
+    def _plug_is_on(self) -> bool | None:
+        if not self.plug.enabled:
+            return None
+        try:
+            return self.plug.is_on()
+        except Exception as e:
+            print(f"smart plug not reachable: {e!r}")
+            return None
+
+    def _wait_until_ready(self) -> bool:
+        deadline = self.clock() + self.cfg.power_boot_timeout_seconds
+        while self.clock() < deadline:
+            try:
+                if self.printer.printer_info().get("state") == "ready":
+                    return True
+            except Exception:
+                pass  # still booting
+            time.sleep(5)
+        return False
+
+    def _power_on(self, thread: slack_mod.Slack | None = None) -> None:
+        """Switch the plug on for a job (no-op without a plug, or when it's already on)."""
+        if self._plug_is_on() is not False:
+            return
+        if thread:
+            thread.post("The printer is switched off; switching it on now (it takes about a minute to start).")
+        self.plug.on()
+        self.idle_since = None
+        print("smart plug: on (job)")
+        if not self._wait_until_ready() and thread:
+            thread.post(f":warning: The printer didn't come up within {self.cfg.power_boot_timeout_seconds // 60} "
+                        "minutes after switching it on. I'll keep waiting; please check it.")
+
+    def maybe_power_off(self) -> None:
+        """Called every loop: switch the plug off after POWER_OFF_IDLE_MINUTES of safe idleness."""
+        if not self.plug.enabled or self.cfg.power_off_idle_minutes <= 0:
+            return
+        with self.lock:
+            working = bool(self.queue) or bool(self.worker and self.worker.is_alive())
+        reason = "a job is queued or running" if working else None
+        if not reason and self._plug_is_on() is not True:
+            reason = "plug off or unknown"
+        reason = reason or power_mod.why_not_off(self.printer, self.cfg.power_off_max_nozzle_c)
+        if reason:
+            self.idle_since = None
+            return
+        now = self.clock()
+        if self.idle_since is None:
+            self.idle_since = now
+        elif now - self.idle_since >= self.cfg.power_off_idle_minutes * 60:
+            self.plug.off()
+            self.idle_since = None
+            print(f"smart plug: off (idle {self.cfg.power_off_idle_minutes:g} min)")
+
+    def _power_command(self, cmd: str, user: str) -> str:
+        """`power` / `power on` / `power off` posted in the channel."""
+        state = self._plug_is_on()
+        idle = (f" It switches off again after {self.cfg.power_off_idle_minutes:g} minutes without a job."
+                if self.cfg.power_off_idle_minutes > 0 else "")
+        if state is None:
+            return ":warning: I can't reach the printer's smart plug right now."
+        if cmd == "on":
+            if state:
+                return "The printer is already on." + idle
+            self.plug.on()
+            self.idle_since = None
+            print(f"smart plug: on ({user})")
+            return "Switching the printer on: it's ready in about a minute." + idle
+        if cmd == "off":
+            approvers = self.cfg.approver_user_ids
+            if approvers and user not in approvers:
+                return f"<@{user}> only an approver can switch the printer off."
+            if not state:
+                return "The printer is already off."
+            with self.lock:
+                if self.queue or (self.worker and self.worker.is_alive()):
+                    return "Not now: a job is queued or running. It switches off by itself when it's idle."
+            if why := power_mod.why_not_off(self.printer, self.cfg.power_off_max_nozzle_c):
+                return f"Not switching it off: {why}."
+            self.plug.off()
+            self.idle_since = None
+            print(f"smart plug: off ({user})")
+            return "Switched the printer off."
+        return f"The printer is {'on' if state else 'off'}." + (idle if state else " Post `power on` to switch it on.")
 
     def _time_left(self) -> str | None:
         try:
@@ -321,4 +430,8 @@ class Server:
                 self.poll_once()
             except Exception as e:  # a Slack hiccup must not kill the service
                 print(f"poll failed: {e!r}")
+            try:
+                self.maybe_power_off()
+            except Exception as e:
+                print(f"power check failed: {e!r}")
             time.sleep(self.cfg.serve_poll_seconds)

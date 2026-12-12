@@ -9,8 +9,10 @@ README.md has the full design; this file is the short version for Claude session
 - `printloop/workflow.py`: the state machine (design, approval, print, monitor, recovery, lost-contact alerts)
 - `printloop/serve.py`: Slack request service (queue, one thread per job, `status` replies, state in `runs/serve_state.json`)
 - `printloop/claude.py`: runs `claude -p` on the user's claude.ai subscription (never an API key; strips ANTHROPIC_API_KEY)
-- `printloop/design.py` (OpenSCAD), `slicer.py` (OrcaSlicer CLI + `profiles/*.json`), `fixer.py`, `detectors.py`
+- `printloop/design.py` (OpenSCAD or Blender per request, self-review of rendered views; Blender runs
+  `blender_harness.py`), `slicer.py` (OrcaSlicer CLI + `profiles/*.json`), `fixer.py`, `detectors.py`
   (Obico + dual rule), `moonraker.py`, `camera.py`, `slack.py` (bot / mcp / webhook backends), `approval.py`
+- `printloop/power.py`: smart plug (Shelly) so the printer is only on while needed; never off while busy or hot
 - `printer/`: snapshot server that runs ON the printer (`/usr/data/printloop`, port 8090)
 - `scripts/`: `setup-mac.sh`, `install-launchd.sh`, `obico-ml.sh`, `build_orca_profiles.py`
 - `.env`: all settings and secrets (Slack bot token, Obico token). Never print, commit or paste its secrets.
@@ -20,7 +22,8 @@ README.md has the full design; this file is the short version for Claude session
 .venv/bin/python -m pytest -q                       # all tests must pass before restarting the service
 .venv/bin/python -m printloop status | preflight | test-alert | cancel | estop
 .venv/bin/python -m printloop bed-view [--z 60] [--park 219,0] [--lower]   # moves the bed: only with someone watching
-.venv/bin/python -m printloop run "description" [--image photo.jpg] [--scad file.scad]
+.venv/bin/python -m printloop run "description" [--image photo.jpg] [--scad file.scad] [--model part.stl]
+.venv/bin/python -m printloop power [on|off]          # smart plug; `off` refuses while busy or the nozzle is hot
 launchctl kickstart -k gui/$(id -u)/com.printloop.serve   # restart the background service after code changes
 ```
 
@@ -38,6 +41,7 @@ launchctl kickstart -k gui/$(id -u)/com.printloop.serve   # restart the backgrou
 
 ## Rules
 - Nothing prints without an explicit human `approve`. Don't add shortcuts around the approval gate.
+- Never cut the printer's power while it's busy or the nozzle is above ~50 °C (use `power.why_not_off()`).
 - Check `busy_reason()` before touching printer services. Never restart Klipper, Moonraker or webrtc during a print.
   Restarting the snapshot server is OK.
 - Only one machine may run `printloop serve` at a time (two would print every request twice).

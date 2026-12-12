@@ -6,3 +6,5 @@ __pycache__/
 *.pyc
 printer-backup/
 tools/
+# OrcaSlicer CLI writes <n>.log into the working directory when slicing fails
+/[0-9]*.log

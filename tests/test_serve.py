@@ -80,7 +80,7 @@ class Log:
 @pytest.fixture
 def cfg(tmp_path):
     return replace(Config.load(), runs_dir=tmp_path, request_channel_id="C0PRINTS", approval_backend="slack",
-                   approver_user_ids=frozenset({OWNER}), serve_poll_seconds=0)
+                   approver_user_ids=frozenset({OWNER}), serve_poll_seconds=0, printer_power="none")
 
 
 @pytest.mark.parametrize("text,want", [

@@ -3,6 +3,8 @@
   python -m printloop run "a wall hook for a 25mm broom handle"
   python -m printloop run --scad my_part.scad "bracket"   # skip generation, start from your model
   python -m printloop run --image sketch.jpg --image photo.heic "replacement knob like the photo, 6mm D-shaft"
+  python -m printloop run --model bracket.stl "bracket"     # print an STL/3MF/OBJ as it is (revise still works)
+  python -m printloop power [on|off]   # smart plug (PRINTER_POWER); `off` only when idle and cool
   python -m printloop serve         # take `print: ...` requests from the shared Slack channel
   python -m printloop preflight
   python -m printloop status
@@ -29,6 +31,10 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--scad", type=Path, help="start from an existing OpenSCAD file instead of generating one")
     run.add_argument("--image", type=Path, action="append", default=[], metavar="PATH",
                      help="reference photo/sketch for the design (repeatable; jpg, png, gif, webp, heic)")
+    run.add_argument("--model", type=Path, action="append", default=[], metavar="PATH",
+                     help="print this 3D file as it is instead of designing one (repeatable; stl, 3mf, obj)")
+    pw = sub.add_parser("power", help="smart plug: show, switch on, or switch off (only when idle and cool)")
+    pw.add_argument("action", nargs="?", choices=("on", "off"))
     bv = sub.add_parser("bed-view", help="(watch the printer!) raise the bed for a photo, to tune BED_PHOTO_Z / "
                         "PHOTO_PARK_XY; Z must already be homed")
     bv.add_argument("--z", type=float, help="bed Z to try (default BED_PHOTO_Z, else 60)")
@@ -41,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     printer = Moonraker(cfg.moonraker_url, cfg.moonraker_api_key, web_url=cfg.moonraker_web_url)
 
     if args.cmd == "run":
-        Workflow(cfg, args.request, images=args.image).run(scad=args.scad)
+        Workflow(cfg, args.request, images=args.image, models=args.model).run(scad=args.scad)
     elif args.cmd == "serve":
         from .serve import Server
         Server(cfg).serve_forever()
@@ -69,6 +75,20 @@ def main(argv: list[str] | None = None) -> int:
         url = cfg.camera_snapshot_url or printer.webcam_snapshot_url()
         if url and not args.lower:
             print("Snapshot:", camera.snapshot(url, cfg.runs_dir / "bed-view", "bed-view").resolve())
+    elif args.cmd == "power":
+        from . import power
+        plug = power.from_config(cfg)
+        if not plug.enabled:
+            print("No smart plug set up (PRINTER_POWER=shelly + SHELLY_URL in .env)")
+            return 1
+        if args.action == "on":
+            plug.on()
+        elif args.action == "off":
+            if why := power.why_not_off(printer, cfg.power_off_max_nozzle_c):
+                print(f"Not switching off: {why}")
+                return 1
+            plug.off()
+        print("Printer power:", "on" if plug.is_on() else "off")
     elif args.cmd == "cancel":
         printer.cancel_and_cool()
         print("Cancelled; heaters off.")

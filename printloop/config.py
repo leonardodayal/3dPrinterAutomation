@@ -87,6 +87,20 @@ class Config:
 
     runs_dir: Path
 
+    # Smart plug (see printloop/power.py): the printer is only on while it's needed
+    printer_power: str = "none"  # none | shelly
+    shelly_url: str | None = None
+    shelly_password: str | None = None
+    power_off_idle_minutes: float = 15  # idle (no job, cool, nothing printing) this long -> plug off; 0 = never
+    power_off_max_nozzle_c: float = 50  # never cut power while the nozzle is hotter (hotend fan must keep running)
+    power_boot_timeout_seconds: int = 300  # wait this long for Klipper after switching the plug on
+
+    # Design tools (printloop/design.py)
+    blender_bin: str | None = None  # Blender 4.5+; unset = OpenSCAD only
+    design_backend: str = "auto"  # auto (Claude picks per request) | openscad | blender
+    design_review_rounds: int = 0  # Claude checks rendered views and fixes its design, up to N times
+    design_polish_rounds: int = 0  # then a critical improvement pass (likeness, smooth forms, overhang analysis)
+
     @classmethod
     def load(cls) -> "Config":
         def path(name: str) -> Path | None:
@@ -131,4 +145,14 @@ class Config:
             printer_notes=_env("PRINTER_NOTES", "") or "",
             thermal_protection_verified=_bool("THERMAL_PROTECTION_VERIFIED"),
             runs_dir=Path(_env("RUNS_DIR", "runs")).expanduser(),
+            printer_power=(_env("PRINTER_POWER", "none") or "none").lower(),
+            shelly_url=_env("SHELLY_URL"),
+            shelly_password=_env("SHELLY_PASSWORD"),
+            power_off_idle_minutes=_float("POWER_OFF_IDLE_MINUTES", 15),
+            power_off_max_nozzle_c=_float("POWER_OFF_MAX_NOZZLE_C", 50),
+            power_boot_timeout_seconds=_int("POWER_BOOT_TIMEOUT_SECONDS", 300),
+            blender_bin=_env("BLENDER_BIN"),
+            design_backend=(_env("DESIGN_BACKEND", "auto") or "auto").lower(),
+            design_review_rounds=_int("DESIGN_REVIEW_ROUNDS", 0),
+            design_polish_rounds=_int("DESIGN_POLISH_ROUNDS", 0),
         )

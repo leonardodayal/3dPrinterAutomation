@@ -87,6 +87,10 @@ class Moonraker:
             bed_temp=(res.get("heater_bed") or {}).get("temperature"),
         )
 
+    def nozzle_temp(self) -> float | None:
+        ext = (self._req("GET", "/printer/objects/query", params={"extruder": "temperature"}).get("status") or {}).get("extruder") or {}
+        return float(ext["temperature"]) if ext.get("temperature") is not None else None
+
     def toolhead(self) -> dict:
         """{homed_axes: 'xyz', position: [x, y, z, e], axis_maximum: [...]}"""
         return (self._req("GET", "/printer/objects/query",

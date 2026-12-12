@@ -35,6 +35,14 @@ def _mark(text: str) -> str:
 IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif"}
 
 
+MODEL_TYPES = {".stl", ".3mf", ".obj"}
+
+
+def model_files(msg: dict) -> list[dict]:
+    """The 3D model attachments of a message (STL / 3MF / OBJ, recognised by file name)."""
+    return [f for f in msg.get("files") or [] if Path(f.get("name", "")).suffix.lower() in MODEL_TYPES]
+
+
 def image_files(msg: dict) -> list[dict]:
     """The image attachments of a message ({id, name, url, mimetype}); other file types are ignored."""
     return [f for f in msg.get("files") or []
@@ -44,7 +52,7 @@ def image_files(msg: dict) -> list[dict]:
 def local_name(file: dict, n: int) -> str:
     """A safe local file name for a Slack attachment, with an image suffix even if Slack's name lacks one."""
     name = re.sub(r"[^\w.-]", "_", Path(file.get("name") or "image").name)[:60] or "image"
-    if Path(name).suffix.lower() not in IMAGE_TYPES:
+    if Path(name).suffix.lower() not in IMAGE_TYPES | MODEL_TYPES:
         sub = (file.get("mimetype") or "image/jpeg").split("/")[-1].lower()
         name += "." + ("jpg" if sub == "jpeg" else sub)
     return f"{n:02d}-{name}"

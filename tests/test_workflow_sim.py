@@ -96,7 +96,8 @@ def make_wf(tmp_path, monkeypatch):
     def make(printer_script, detector_script, answers):
         cfg = replace(Config.load(), runs_dir=tmp_path, thermal_protection_verified=True,
                       slack_webhook_url=None, slack_bot_token=None, approval_backend="cli",
-                      check_interval_seconds=0, obico_ml_url="http://ml", bed_photo_z=0, finish_photo_lift=False)
+                      check_interval_seconds=0, obico_ml_url="http://ml", bed_photo_z=0, finish_photo_lift=False,
+                      blender_bin=None, design_review_rounds=0, design_polish_rounds=0)
         w = wf_mod.Workflow(cfg, "a cube", tmp_path / "run")
         w.slack.enabled = True  # enabled, but posting is stubbed below
         w.slack.post = lambda *a, **k: None
@@ -255,3 +256,36 @@ def test_bed_photo_moves_go_to_the_workflows_printer(make_wf):
     w.bed_snap("bed", wf_mod.Plan(Path("m.scad"), Path("m.stl"), None))
     w.lower_bed()
     assert any("G1 Z48.0" in g for g in sent) and any("G1 Z250.0" in g for g in sent)
+
+
+def test_upload_that_doesnt_slice_asks_to_revise_then_prints(make_wf, monkeypatch, tmp_path):
+    """An uploaded model goes straight to approval (no Claude); if it can't be sliced (too big),
+    only revise/abort are offered, and the revised design prints."""
+    from printloop import design
+    built = []
+
+    def fake_from_uploads(models, out_dir, openscad_bin, version=1):
+        built.append([m.name for m in models])
+        scad = out_dir / "model_v1.scad"
+        scad.write_text('import("upload1_big.stl");')
+        stl = scad.with_suffix(".stl")
+        stl.write_text("solid")
+        return design.Design(scad, stl, None, "Your uploaded model", ["It's 300.0 × 10.0 × 10.0 mm, bigger than..."])
+
+    real_slice = wf_mod.slicer.slice_model
+    sliced = []
+
+    def slice_once_fails(cfg, stl, overrides, out, tag):
+        sliced.append(tag)
+        if tag == "v1":
+            raise wf_mod.slicer.SliceError("No object is fully inside the print volume")
+        return real_slice(cfg, stl, overrides, out, tag)
+
+    monkeypatch.setattr(wf_mod.design, "from_uploads", fake_from_uploads)
+    monkeypatch.setattr(wf_mod.slicer, "slice_model", slice_once_fails)
+    w = make_wf(printer_script=["printing", "complete"], detector_script=[Signal.OK],
+                answers=[("revise", "scale it to 50%"), ("approve", "")])
+    w.models = [tmp_path / "big.stl"]
+    w.run()
+    assert built == [["big.stl"]] and sliced == ["v1", "v2"]
+    assert w.asked[0][1] == "revise" and w.printer.calls.count("start") == 1

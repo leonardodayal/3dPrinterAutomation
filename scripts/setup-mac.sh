@@ -5,7 +5,7 @@
 #   1. Copy this project folder to the Mac (include .env and profiles/; skip .venv, runs/, tools/, printer-backup/)
 #   2. bash scripts/setup-mac.sh
 #
-# Installs (Homebrew): python@3.12, colima, docker, openscad@snapshot, orcaslicer
+# Installs (Homebrew): python@3.12, colima, docker, openscad@snapshot, orcaslicer, blender
 #   without Homebrew (e.g. Intel Macs): the same tools into ~/.local/bin and ~/Applications, see install_without_brew
 # Builds:  .venv, the Obico ML detector image, and starts the detector container
 # Checks:  .env, Claude Code login, printer / camera reachability, sleep settings
@@ -29,6 +29,7 @@ esac
 #   ~/Applications: OpenSCAD (latest snapshot), OrcaSlicer
 # Versions are pinned to what was tested; bump them here.
 COLIMA_VER=v0.10.3 LIMA_VER=2.3.0 DOCKER_VER=29.10.0 BUILDX_VER=v0.39.1 ORCA_VER=v2.5.2
+BLENDER_VER=4.5.17  # 4.5 LTS: Blender 5 dropped Intel Macs
 
 install_without_brew() {
   local bin="$HOME/.local/bin" dl arch darch bxarch mp app
@@ -89,6 +90,8 @@ install_without_brew() {
   scad=$(curl -fsSL https://files.openscad.org/snapshots/ | grep -oE 'OpenSCAD-[0-9.]+\.dmg' | sort -uV | tail -1)
   [ -n "$scad" ] || fail "couldn't find an OpenSCAD snapshot at files.openscad.org/snapshots"
   install_dmg "https://files.openscad.org/snapshots/$scad" OpenSCAD
+  [ "$arch" = arm64 ] && local barch=arm64 || local barch=x64
+  install_dmg "https://download.blender.org/release/Blender${BLENDER_VER%.*}/blender-$BLENDER_VER-macos-$barch.dmg" Blender
   install_dmg "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/$ORCA_VER/OrcaSlicer_Mac_universal_${ORCA_VER#v}.dmg" OrcaSlicer
   rm -rf "$dl"
 
@@ -106,7 +109,7 @@ if command -v brew >/dev/null; then
   for f in python@3.12 colima docker; do
     brew list --formula "$f" >/dev/null 2>&1 && green "$f" || { echo "installing $f"; brew install "$f"; }
   done
-  for c in openscad@snapshot orcaslicer; do
+  for c in openscad@snapshot orcaslicer blender; do
     brew list --cask "$c" >/dev/null 2>&1 && green "$c" || { echo "installing $c"; brew install --cask "$c"; }
   done
   PY="$(brew --prefix python@3.12)/bin/python3.12"
@@ -134,6 +137,14 @@ if command -v openscad >/dev/null; then SCAD=openscad; else SCAD=$(app_bin OpenS
 [ -n "$SCAD" ] || fail "OpenSCAD not found (no openscad command, no OpenSCAD.app)"
 sed -i '' "s#^OPENSCAD_BIN=.*#OPENSCAD_BIN=$SCAD#" .env
 green "slicer: $ORCA | openscad: $SCAD"
+# Blender: organic designs (figurines etc.); without it everything is designed in OpenSCAD.
+BLENDER=$(app_bin Blender Blender)
+if [ -n "$BLENDER" ]; then
+  grep -q '^BLENDER_BIN=' .env && sed -i '' "s#^BLENDER_BIN=.*#BLENDER_BIN=$BLENDER#" .env || echo "BLENDER_BIN=$BLENDER" >> .env
+  green "blender: $BLENDER"
+else
+  warn "Blender not found: designs use OpenSCAD only"
+fi
 
 step "Docker (Colima) + Obico failure detector"
 # vz = Apple's Virtualization.framework (no QEMU needed; Homebrew's colima pulls in QEMU, the no-brew install doesn't)
