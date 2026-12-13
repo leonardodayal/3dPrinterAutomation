@@ -2,8 +2,14 @@ from printloop.bedview import BedView, PART_MARGIN, finish_end_gcode, gcode_max_
 
 
 class Printer:
-    def __init__(self, homed="xyz", z=250.0, busy=None, state="complete"):
+    def __init__(self, homed="xyz", z=250.0, busy=None, state="complete", last=None):
         self.homed, self.z, self.busy, self.state, self.sent = homed, z, busy, state, []
+        self.last = last  # newest print-history entry
+
+    def last_job(self):
+        if isinstance(self.last, Exception):
+            raise self.last
+        return self.last
 
     def toolhead(self):
         return {"homed_axes": self.homed, "position": [0, 0, self.z, 0], "axis_maximum": [229, 227, 255, 0]}
@@ -58,3 +64,15 @@ def test_end_gcode_keeps_motors_on_and_gcode_height(tmp_path):
     assert gcode_max_z(f) == 12.4
     f.write_text("G1 Z0.2 F600\nG1 X1 Z5.6\nG0 Z3\n")
     assert gcode_max_z(f) == 5.6
+
+
+def test_raise_respects_the_last_print_in_the_printers_history(tmp_path):
+    touchscreen = {"filename": "vase.gcode", "status": "cancelled", "metadata": {"object_height": 70.0}}
+    p = Printer(last=touchscreen)
+    assert view(p, tmp_path).raise_for_photo(40) is None and f"G1 Z{70 + PART_MARGIN:.1f}" in p.sent[-1]
+
+    p = Printer(last={"filename": "mystery.gcode", "status": "completed", "metadata": {}})
+    assert "no known height" in view(p, tmp_path).raise_for_photo(40) and not p.sent
+
+    p = Printer(last=OSError("timeout"))
+    assert "print history" in view(p, tmp_path).raise_for_photo(40) and not p.sent

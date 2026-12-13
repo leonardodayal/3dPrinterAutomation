@@ -91,6 +91,12 @@ class Moonraker:
         ext = (self._req("GET", "/printer/objects/query", params={"extruder": "temperature"}).get("status") or {}).get("extruder") or {}
         return float(ext["temperature"]) if ext.get("temperature") is not None else None
 
+    def last_job(self) -> dict | None:
+        """The newest entry of Moonraker's print history (any source: printloop, touchscreen, Creality Print):
+        {filename, status, metadata: {object_height, ...}}, or None if nothing was ever printed."""
+        jobs = self._req("GET", "/server/history/list", params={"limit": 1, "order": "desc"}).get("jobs") or []
+        return jobs[0] if jobs else None
+
     def toolhead(self) -> dict:
         """{homed_axes: 'xyz', position: [x, y, z, e], axis_maximum: [...]}"""
         return (self._req("GET", "/printer/objects/query",

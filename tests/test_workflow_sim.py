@@ -253,6 +253,7 @@ def test_bed_photo_moves_go_to_the_workflows_printer(make_wf):
     sent = []
     w.printer.toolhead = lambda: {"homed_axes": "xyz", "position": [0, 0, 48, 0], "axis_maximum": [229, 227, 255, 0]}
     w.printer.gcode = sent.append
+    w.printer.last_job = lambda: {"filename": "x.gcode", "metadata": {"object_height": 10.0}}
     w.bed_snap("bed", wf_mod.Plan(Path("m.scad"), Path("m.stl"), None))
     w.lower_bed()
     assert any("G1 Z48.0" in g for g in sent) and any("G1 Z250.0" in g for g in sent)

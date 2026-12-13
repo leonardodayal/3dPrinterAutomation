@@ -9,7 +9,10 @@ END_PRINT leaves it) the photos show almost nothing, and the stock park spot put
   bed photo is useful. That moves the bed TOWARD the nozzle, so it is guarded:
   * only when Z is still homed (after a printloop print). Never home just for a photo: homing drives the bed up
     into the nozzle, which is exactly what can't be done before knowing the bed is clear;
-  * the gap is at least the tallest part printloop knows about (last finished part, current model) + PART_MARGIN;
+  * the gap is at least the tallest part that may be on the bed + PART_MARGIN: the last print in the printer's
+    own history (whoever started it, finished or not: it may still be there), the last part printloop finished,
+    and the model about to print. If the last print's height is unknown, or the history can't be read, the bed
+    doesn't move;
   * never while the printer is busy.
   Something unknown and taller than the gap on the bed would still be hit: keep BED_PHOTO_Z generous.
 """
@@ -88,7 +91,18 @@ class BedView:
         th, homed = self._homed_z()
         if not homed:
             return "Z isn't homed (e.g. after a touchscreen print), and homing could hit whatever is on the bed"
-        target = max(z, max(part_height, self.last_part_height()) + PART_MARGIN)
+        try:
+            job = self.printer.last_job()
+        except Exception as e:
+            return f"can't read the printer's print history ({str(e)[:80]}), so I don't know what's on the bed"
+        last = 0.0
+        if job:
+            height = (job.get("metadata") or {}).get("object_height")
+            if height is None:
+                return (f"the last print ({job.get('filename', '?')}) has no known height and may still be on "
+                        "the bed")
+            last = float(height)
+        target = max(z, max(part_height, self.last_part_height(), last) + PART_MARGIN)
         zmax = float((th.get("axis_maximum") or [0, 0, 255])[2])
         target = min(target, zmax - LOWER_MARGIN)
         x, y = self.park_xy
