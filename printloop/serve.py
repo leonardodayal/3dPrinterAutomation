@@ -37,7 +37,11 @@ from .config import Config
 from .moonraker import Moonraker
 from .workflow import Workflow
 
-REQUEST_RE = re.compile(r"^\s*(?:<@\w+>\s*)?print\b[\s:,-]*(?P<what>.+)", re.IGNORECASE | re.DOTALL)
+REQUEST_RE = re.compile(r"^\s*(?:<@\w+>\s*)?print\b[\s:,-]*(?:me\b[\s:,-]*)?(?P<what>.+)", re.IGNORECASE | re.DOTALL)
+# "print this", "print me this stl file!": nothing to design, just the attachment
+JUST_THE_FILE_RE = re.compile(r"^(?:me\s+)?(?:this|these|it|that|the)?\s*(?:attached\s+)?(?:stl|3mf|obj|3d)?\s*"
+                              r"(?:files?|models?|parts?|ones?|photos?|images?|pics?|pictures?)?\s*(?:please|pls)?[\s!.?]*$",
+                              re.IGNORECASE)
 STATUS_RE = re.compile(r"^\s*(status|eta)\b|how long", re.IGNORECASE)
 CHANNEL_STATUS_RE = re.compile(r"^\s*(?:<@\w+>\s*)?(status|queue|eta)\s*[?!.]*\s*$", re.IGNORECASE)
 QUEUE_RE = re.compile(r"^\s*queue\b", re.IGNORECASE)
@@ -92,8 +96,8 @@ def parse_request(text: str, has_images: bool = False, has_models: bool = False,
     """The part to make, from a top-level message: `print: …`, or `@printloop …` (mentioned=True, text
     without the mention; a leading `print` is optional then)."""
     if mentioned:
-        what = re.sub(r"^\s*print\b[\s:,-]*", "", text or "", flags=re.IGNORECASE).strip()
-        if len(what) >= 3:
+        what = re.sub(r"^\s*print\b[\s:,-]*(?:me\b[\s:,-]*)?", "", text or "", flags=re.IGNORECASE).strip()
+        if len(what) >= 3 and not ((has_models or has_images) and JUST_THE_FILE_RE.match(what)):
             return what
         return MODEL_ONLY_REQUEST if has_models else IMAGE_ONLY_REQUEST if has_images else None
     m = REQUEST_RE.match(text or "")
@@ -102,6 +106,8 @@ def parse_request(text: str, has_images: bool = False, has_models: bool = False,
             return MODEL_ONLY_REQUEST if has_models else IMAGE_ONLY_REQUEST  # `print` + a file
         return None
     what = m.group("what").strip()
+    if (has_images or has_models) and JUST_THE_FILE_RE.match(what):
+        return MODEL_ONLY_REQUEST if has_models else IMAGE_ONLY_REQUEST
     return what if len(what) >= 3 else None
 
 

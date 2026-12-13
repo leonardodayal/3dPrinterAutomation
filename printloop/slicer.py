@@ -66,6 +66,9 @@ def _orca_value(existing, v: str):
     return v
 
 
+THIN_WALLS = {"wall_generator": "arachne", "min_feature_size": "10%", "min_bead_width": "50%"}
+
+
 def slice_model(cfg: Config, stl: Path, overrides: dict[str, str], out_dir: Path, tag: str) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     gcode = out_dir / f"{stl.stem}_{tag}.gcode"
@@ -105,6 +108,12 @@ def slice_model(cfg: Config, stl: Path, overrides: dict[str, str], out_dir: Path
         produced = sorted((out_dir / f"orca_{tag}").glob("plate_*.gcode"))
         if produced:
             produced[0].rename(gcode)
+    if (r.returncode != 0 and cfg.slicer == "orca" and "empty first layer" in (r.stderr or r.stdout)
+            and "wall_generator" not in overrides):
+        # Thin parts touching the bed (print-in-place fins, slanted walls) are narrower than one line: the
+        # classic wall generator drops them and the first layer comes out empty. Arachne prints thin walls.
+        print("empty first layer: retrying with the Arachne wall generator for thin parts")
+        return slice_model(cfg, stl, {**overrides, **THIN_WALLS}, out_dir, tag)
     if r.returncode != 0 or not gcode.exists():
         raise SliceError(f"Slicer failed ({r.returncode}):\n{(r.stderr or r.stdout)[-3000:]}")
     return gcode

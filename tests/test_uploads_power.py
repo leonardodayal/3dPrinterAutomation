@@ -1,4 +1,5 @@
 """Uploaded 3D files (STL/3MF/OBJ) and the smart plug (printloop/power.py)."""
+import json
 import shutil
 import struct
 import threading
@@ -270,3 +271,40 @@ def test_from_config(cfg):
     assert isinstance(power.from_config(replace(cfg, printer_power="shelly", shelly_url="http://x")), power.ShellyPlug)
     with pytest.raises(SystemExit):
         power.from_config(replace(cfg, printer_power="shelly", shelly_url=None))
+
+
+def test_thin_first_layer_retries_with_arachne(tmp_path, monkeypatch):
+    import dataclasses
+    import subprocess
+    from types import SimpleNamespace
+    from printloop import slicer
+    from printloop.config import Config
+
+    for n in ("machine", "process", "filament"):
+        (tmp_path / f"{n}.json").write_text('{"wall_generator": "classic"}' if n == "process" else "{}")
+    cfg = dataclasses.replace(Config.load(), slicer="orca", slicer_bin="orca", finish_photo_lift=False,
+                              orca_machine=tmp_path / "machine.json", orca_process=tmp_path / "process.json",
+                              orca_filament=tmp_path / "filament.json")
+    calls = []
+
+    def run(cmd, **kw):
+        work = Path(cmd[cmd.index("--outputdir") + 1])
+        process = json.loads((work / "process.json").read_text())
+        calls.append(process["wall_generator"])
+        if process["wall_generator"] == "classic":
+            return SimpleNamespace(returncode=156, stdout="", stderr="x.stl: One object has an empty first layer and can't be printed.")
+        (work / "plate_1.gcode").write_text("; ok")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(slicer.subprocess, "run", run)
+    stl = tmp_path / "ring.stl"
+    stl.write_text("solid x\nendsolid x\n")
+    assert slicer.slice_model(cfg, stl, {}, tmp_path / "out", "v1").read_text() == "; ok"
+    assert calls == ["classic", "arachne"]
+
+
+def test_print_me_this_file_is_the_attachment():
+    from printloop.serve import IMAGE_ONLY_REQUEST, MODEL_ONLY_REQUEST, parse_request
+    assert parse_request("print me this stl file!", has_models=True, mentioned=True) == MODEL_ONLY_REQUEST
+    assert parse_request("print: this one please", has_images=True) == IMAGE_ONLY_REQUEST
+    assert parse_request("print me a phone stand") == "a phone stand"
