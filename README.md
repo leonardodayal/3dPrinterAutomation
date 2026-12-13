@@ -25,9 +25,17 @@ Automates the loop in the implementation handoff for the Creality K1C:
 ## Print requests from coworkers (Slack)
 
 Run `python -m printloop serve` on the Mac next to the printer. Coworkers post a new message in the shared
-channel (`REQUEST_CHANNEL_ID`) starting with `print`:
+channel (`REQUEST_CHANNEL_ID`) that mentions the bot, or starts with `print`:
 
-> print: a cable clip for a 6 mm cable, 3 of them
+> @printloop a cable clip for a 6 mm cable, 3 of them
+
+**Buttons (Socket Mode).** With `SLACK_APP_TOKEN` set, every question in a thread gets one button per answer
+(Approve · Revise… · Abort; Real failure · False alarm …). `Revise…` opens a pop-up for what to change (photos
+still go in the thread). Clicks follow the same rules as typed answers: a refused click gets a reply only the
+clicker sees, and the question updates in place ("Approved by X · waiting for Y"); once answered its buttons
+are replaced by the outcome. Messages arrive instantly instead of every `SERVE_POLL_SECONDS`. Socket Mode is an
+outgoing websocket, so the Mac needs no public URL. Without the token, everything is polled and typed as before;
+typed answers (also `@printloop approve`) always work.
 
 Attach photos or sketches to the request (or post just `print` with a photo) and Claude designs from them,
 using any measurements written in them. Images posted later in the thread are used by the next `revise …`.
@@ -122,6 +130,13 @@ ssh root@<printer> 'chmod +x /etc/init.d/S99printloop_snapshot && /etc/init.d/S9
 ```
 To remove it, stop it and delete those two files.
 
+## When the bot is offline
+
+The pinned how-to (`STATUS_MESSAGE_TS` = its message ts) gets a second line that `printloop serve` keeps up to
+date: :large_green_circle: *Bot online* when it starts, :red_circle: *Bot offline since …* when it is stopped
+(Mac shutdown or restart, `launchctl kickstart -k`). A crash or power cut can't update it. Nothing posted
+while the bot is down is lost: it reads what it missed when it's back, and its first reply says it was offline.
+
 ### Bed position for photos
 
 The camera sits high at the front, so with the bed at the bottom (where the stock `END_PRINT` leaves it) photos show
@@ -129,12 +144,12 @@ almost nothing. See `printloop/bedview.py`.
 
 - **Finish photo** (`FINISH_PHOTO_LIFT=1`, default): printloop's own prints end with a custom end G-code. It does the
   stock cleanup, but the bed stops 10 mm below the nozzle over the finished part, the head parks at `PHOTO_PARK_XY`
-  (default `219,0`, front right) and the motors stay on. After the finish photo the bed is lowered. Prints from the
+  (default `5,220`, back left, so it doesn't shade the part) and the motors stay on. After the finish photo the bed is lowered. Prints from the
   touchscreen are unchanged.
 - **Approval photo** (`BED_PHOTO_Z`, default `0` = off): raises the bed to that Z before the bed photo. This only
   happens when Z is still homed (it never homes to take a photo) and the printer isn't busy, and the gap always stays
   at least the tallest known part + 15 mm. An unknown taller object on the bed would still be hit.
-- Tune both with someone watching the printer: `python -m printloop bed-view --z 60 --park 219,0` moves the bed and
+- Tune both with someone watching the printer: `python -m printloop bed-view --z 60 --park 5,220` moves the bed and
   saves a snapshot path; `bed-view --lower` lowers it again.
 
 ## Printer power (smart plug)
@@ -178,6 +193,7 @@ printer is free and the bed is clear.
 | `printloop/blender_harness.py` | runs inside Blender: Claude's script → one watertight, scaled, flat-based STL |
 | `printloop/fixer.py` | Claude failure diagnosis → settings/model diff |
 | `printloop/detectors.py` | Obico ML client, K1C stub, dual rule |
+| `printloop/interactive.py` | Slack Socket Mode: buttons, revise pop-up, instant events |
 | `printloop/power.py` | smart plug (Shelly): printer only on while needed |
 | `printloop/moonraker.py`, `camera.py`, `slack.py`, `slicer.py`, `approval.py` | integrations |
 | `tests/` | unit tests + full-loop simulation with a fake printer (`pytest`) |

@@ -21,12 +21,15 @@ Claude Code call on your subscription, so keep it at a minute or more; with the 
 from __future__ import annotations
 
 import json
+import os
 import re
+import signal
 import threading
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
 
+from . import interactive as ui
 from . import power as power_mod
 from . import slack as slack_mod
 from .slack import image_files, model_files
@@ -40,9 +43,16 @@ CHANNEL_STATUS_RE = re.compile(r"^\s*(?:<@\w+>\s*)?(status|queue|eta)\s*[?!.]*\s
 QUEUE_RE = re.compile(r"^\s*queue\b", re.IGNORECASE)
 CANCEL_RE = re.compile(r"^\s*(cancel|abort)\b", re.IGNORECASE)
 POWER_RE = re.compile(r"^\s*(?:<@\w+>\s*)?power(?:\s+(?P<cmd>on|off))?\s*[?!.]*\s*$", re.IGNORECASE)
+LATE_SECONDS = 180  # a message this old when first seen was posted while the service was down
+BACK_ONLINE = ":wave: Sorry for the wait, I was offline. "
+STATUS_ONLINE = ":large_green_circle: *Bot online*: I reply to requests within seconds."
+STATUS_OFFLINE = (":red_circle: *Bot offline since {when}*: requests posted now are saved and start automatically "
+                  "when I'm back.")
+STATUS_LINE_RE = re.compile(r"^:(?:large_green_circle|red_circle): \*Bot (?:online|offline)[^\n]*\n*")
 IMAGE_ONLY_REQUEST = "the part shown in the attached image(s)"
 MODEL_ONLY_REQUEST = "the attached 3D model"
-HELP = ("Post a new message here starting with `print`, e.g. `print: a cable clip for a 6 mm cable`. "
+HELP = ("Post a new message here that mentions me, e.g. `@printloop a cable clip for a 6 mm cable` "
+        "(or start it with `print:`). "
         "Attach photos or sketches if they help (measurements in them are used), "
         "or a 3D file (STL, 3MF, OBJ) to print it as it is. "
         "I'll design it, ask you and an approver to `approve` it in the thread, print it and report back. "
@@ -72,7 +82,20 @@ class Job:
     cancelled: bool = False
 
 
-def parse_request(text: str, has_images: bool = False, has_models: bool = False) -> str | None:
+def split_mention(text: str, bot_id: str | None) -> tuple[bool, str]:
+    """`@printloop …` -> (True, "…"); anything else -> (False, text)."""
+    m = re.match(rf"^\s*<@{re.escape(bot_id)}(?:\|[^>]*)?>[\s:,-]*", text or "") if bot_id else None
+    return (True, text[m.end():]) if m else (False, text or "")
+
+
+def parse_request(text: str, has_images: bool = False, has_models: bool = False, mentioned: bool = False) -> str | None:
+    """The part to make, from a top-level message: `print: …`, or `@printloop …` (mentioned=True, text
+    without the mention; a leading `print` is optional then)."""
+    if mentioned:
+        what = re.sub(r"^\s*print\b[\s:,-]*", "", text or "", flags=re.IGNORECASE).strip()
+        if len(what) >= 3:
+            return what
+        return MODEL_ONLY_REQUEST if has_models else IMAGE_ONLY_REQUEST if has_images else None
     m = REQUEST_RE.match(text or "")
     if not m:
         if (has_images or has_models) and re.match(r"^\s*(?:<@\w+>\s*)?print\b[\s:,.!-]*$", text or "", re.IGNORECASE):
@@ -96,6 +119,8 @@ class Server:
         self.plug = plug or power_mod.from_config(cfg)
         self.clock = clock
         self.idle_since: float | None = None  # when the printer last became safe to switch off
+        self.bot_id = self.slack.bot_user_id  # for `@printloop …` requests
+        self.socket = None  # Socket Mode client once connected (serve_forever)
         self.state_path = cfg.runs_dir / "serve_state.json"
         self.queue: deque[Job] = deque()
         self.current: Job | None = None
@@ -150,16 +175,18 @@ class Server:
             if self.slack.is_own(msg):
                 continue
             text, images, models = msg.get("text", ""), image_files(msg), model_files(msg)
+            mentioned, text = split_mention(text, self.bot_id)
+            back = BACK_ONLINE if time.time() - float(msg["ts"]) > LATE_SECONDS else ""
             if CHANNEL_STATUS_RE.match(text):
-                self._post_safe(msg["ts"], self._overview_text())
+                self._post_safe(msg["ts"], back + self._overview_text())
                 continue
             if (pm := POWER_RE.match(text)) and self.plug.enabled:
                 self._post_safe(msg["ts"], self._power_command((pm.group("cmd") or "").lower(), msg.get("user", "")))
                 continue
-            what = parse_request(text, bool(images), bool(models))
+            what = parse_request(text, bool(images), bool(models), mentioned)
             if what is None:
-                if re.match(r"^\s*print\b", text, re.I):
-                    self.slack.post(HELP, thread_ts=msg["ts"])
+                if mentioned or re.match(r"^\s*print\b", text, re.I):
+                    self.slack.post(back + HELP, thread_ts=msg["ts"])
                 continue
             job = Job(msg["ts"], msg.get("user", ""), what, seen_ts=msg["ts"], files=images, models=models)
             with self.lock:
@@ -174,7 +201,7 @@ class Server:
                      if models and self.slack.can_download else
                      "Starting now: I'll design it and ask for approval in this thread.")
             self.slack.post(
-                f"<@{job.user}> got it: _{what}_{pics}. "
+                back + f"<@{job.user}> got it: _{what}_{pics}. "
                 + (start
                    if not ahead else f"You're #{ahead + 1} in line; I'll start here when the printer is free.")
                 + " Reply `status` or `cancel` here any time.",
@@ -411,7 +438,7 @@ class Server:
                 if float(m["ts"]) <= float(job.seen_ts or job.ts) or self.slack.is_own(m):
                     continue
                 job.seen_ts = m["ts"]
-                text, user = m.get("text", ""), m.get("user", "")
+                text, user = split_mention(m.get("text", ""), self.bot_id)[1], m.get("user", "")
                 if QUEUE_RE.match(text):
                     self._post_safe(job.ts, self._overview_text())
                 elif STATUS_RE.search(text):
@@ -420,11 +447,43 @@ class Server:
                     self._post_safe(job.ts, reply)
         self._save_state()
 
+    # --- online/offline line on the pinned how-to (STATUS_MESSAGE_TS) --------
+    def set_status_line(self, online: bool) -> None:
+        ts = self.cfg.status_message_ts
+        if not ts:
+            return
+        try:
+            text = self.slack.message_text(ts)
+            if not text:
+                return
+            header, _, body = text.partition("\n")
+            while m := slack_mod._OWN.match(header):  # update() adds the printloop marker back once
+                header = header[m.end():].lstrip()
+            body = STATUS_LINE_RE.sub("", body.lstrip("\n"), count=1)
+            line = STATUS_ONLINE if online else STATUS_OFFLINE.format(
+                when=time.strftime("%a %-I:%M %p").replace(" 0", " "))
+            new = f"{header}\n{line}\n\n{body}"
+            if new != text:
+                self.slack.update(ts, new)
+        except Exception as e:
+            print(f"status line update failed: {e!r}")
+
+    def _on_sigterm(self, signum, frame) -> None:
+        """Mac shutting down / restart / `launchctl kickstart -k`: show offline on the pinned message, then go."""
+        print("stopping (SIGTERM): marking the bot offline")
+        self.set_status_line(False)
+        os._exit(0)
+
     # --- main loop ---------------------------------------------------------
     def serve_forever(self) -> None:
         print(f"printloop serve: watching {self.cfg.request_channel_id} every {self.cfg.serve_poll_seconds}s "
               f"(approvers: {', '.join(sorted(self.cfg.approver_user_ids)) or 'anyone'}; "
               f"queued: {len(self.queue)})")
+        if self.cfg.slack_app_token and isinstance(self.slack, slack_mod.BotSlack):
+            self.socket = ui.start(self.cfg.slack_app_token, self.cfg.slack_bot_token, self.cfg.request_channel_id)
+        signal.signal(signal.SIGTERM, self._on_sigterm)
+        self.set_status_line(True)
+        version = ui.INBOX.version
         while True:
             try:
                 self.poll_once()
@@ -434,4 +493,5 @@ class Server:
                 self.maybe_power_off()
             except Exception as e:
                 print(f"power check failed: {e!r}")
-            time.sleep(self.cfg.serve_poll_seconds)
+            # Socket Mode: wake as soon as something is posted; otherwise check every SERVE_POLL_SECONDS.
+            version = ui.wait_for_activity(ui.INBOX, version, self.cfg.serve_poll_seconds)

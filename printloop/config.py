@@ -95,6 +95,10 @@ class Config:
     power_off_max_nozzle_c: float = 50  # never cut power while the nozzle is hotter (hotend fan must keep running)
     power_boot_timeout_seconds: int = 300  # wait this long for Klipper after switching the plug on
 
+    # Slack Socket Mode (printloop/interactive.py): buttons, @mentions, instant events
+    slack_app_token: str | None = None
+    status_message_ts: str | None = None  # the pinned how-to: its 2nd line shows whether the bot is online
+
     # Design tools (printloop/design.py)
     blender_bin: str | None = None  # Blender 4.5+; unset = OpenSCAD only
     design_backend: str = "auto"  # auto (Claude picks per request) | openscad | blender
@@ -125,6 +129,8 @@ class Config:
             slack_mcp_channel_id=_env("SLACK_MCP_CHANNEL_ID"),
             slack_webhook_url=_env("SLACK_WEBHOOK_URL"),
             slack_bot_token=_env("SLACK_BOT_TOKEN"),
+            slack_app_token=_env("SLACK_APP_TOKEN"),
+            status_message_ts=_env("STATUS_MESSAGE_TS"),
             slack_channel_id=_env("SLACK_CHANNEL_ID"),
             request_channel_id=_env("REQUEST_CHANNEL_ID"),
             approver_user_ids=frozenset(u.strip() for u in (_env("APPROVER_USER_IDS", "") or "").split(",") if u.strip()),
@@ -133,7 +139,7 @@ class Config:
             approval_poll_seconds=_int("APPROVAL_POLL_SECONDS", 10),
             finish_photo_lift=_bool("FINISH_PHOTO_LIFT", True),
             bed_photo_z=_float("BED_PHOTO_Z", 0),
-            photo_park_xy=tuple(float(v) for v in (_env("PHOTO_PARK_XY", "219,0") or "219,0").split(",")[:2]),
+            photo_park_xy=tuple(float(v) for v in (_env("PHOTO_PARK_XY", "5,220") or "5,220").split(",")[:2]),
             check_interval_seconds=_int("CHECK_INTERVAL_SECONDS", 120),
             pause_timeout_seconds=_int("PAUSE_TIMEOUT_SECONDS", 900),
             obico_ml_url=(_env("OBICO_ML_URL") or "").rstrip("/") or None,

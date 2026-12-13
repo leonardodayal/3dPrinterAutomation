@@ -32,6 +32,14 @@ def _mark(text: str) -> str:
     return text if text.startswith(MARKER) else f"{MARKER} · {text}"
 
 
+def _mark_blocks(blocks: list[dict]) -> list[dict]:
+    """The bot's marker on the first text block too, so the message looks like its other posts."""
+    if blocks and blocks[0].get("type") == "section" and "text" in blocks[0]:
+        first = dict(blocks[0], text=dict(blocks[0]["text"], text=_mark(blocks[0]["text"]["text"])))
+        return [first] + list(blocks[1:])
+    return blocks
+
+
 IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif"}
 
 
@@ -94,6 +102,30 @@ class Slack:
 
     def thread_replies(self, ts: str) -> list[dict]:
         raise NotImplementedError
+
+    # --- buttons (Socket Mode, see interactive.py); defaults: plain text, no buttons ---------------
+    @property
+    def interactive(self) -> bool:
+        """True when button clicks can reach us (bot backend + Socket Mode connected)."""
+        return False
+
+    @property
+    def bot_user_id(self) -> str | None:
+        return None
+
+    def post_blocks(self, text: str, blocks: list[dict], thread_ts: str | None = None) -> str | None:
+        return self.post(text, thread_ts=thread_ts)
+
+    def update(self, ts: str, text: str, blocks: list[dict] | None = None) -> bool:
+        return False
+
+    def message_text(self, ts: str) -> str | None:
+        """The current text of one top-level channel message (None if this backend can't read it)."""
+        return None
+
+    def ephemeral(self, user: str, text: str, thread_ts: str | None = None) -> None:
+        """A reply only `user` sees; falls back to a normal reply."""
+        self.post(text, thread_ts=thread_ts)
 
     def channel_messages(self, oldest: str | None) -> list[dict]:
         """Top-level messages newer than `oldest` (oldest first): [{ts, user, text}]."""
@@ -184,6 +216,47 @@ class BotSlack(Slack):
             payload["thread_ts"] = thread_ts
         self._api("files.completeUploadExternal", json=payload)
 
+    @property
+    def interactive(self) -> bool:
+        from .interactive import INBOX
+        return INBOX.connected
+
+    @property
+    def bot_user_id(self) -> str | None:
+        if not hasattr(self, "_bot_user_id"):
+            try:
+                self._bot_user_id = self._api("auth.test").get("user_id")
+            except Exception as e:
+                print(f"auth.test failed: {e!r}")
+                return None
+        return self._bot_user_id
+
+    def post_blocks(self, text, blocks, thread_ts=None):
+        payload = {"channel": self.channel_id, "text": _mark(text), "blocks": _mark_blocks(blocks)}
+        if thread_ts:
+            payload["thread_ts"] = thread_ts
+        return self._api("chat.postMessage", json=payload)["ts"]
+
+    def update(self, ts, text, blocks=None):
+        payload = {"channel": self.channel_id, "ts": ts, "text": _mark(text)}
+        if blocks is not None:
+            payload["blocks"] = _mark_blocks(blocks)
+        try:
+            self._api("chat.update", json=payload)
+            return True
+        except RuntimeError as e:
+            print(f"chat.update failed: {e}")
+            return False
+
+    def ephemeral(self, user, text, thread_ts=None):
+        payload = {"channel": self.channel_id, "user": user, "text": text}
+        if thread_ts:
+            payload["thread_ts"] = thread_ts
+        try:
+            self._api("chat.postEphemeral", json=payload)
+        except RuntimeError:
+            self.post(text, thread_ts=thread_ts)
+
     def download(self, file, dest):
         if "files:read" in self.missing_scopes or not file.get("url"):
             raise RuntimeError("can't download Slack files (the app needs the files:read scope)")
@@ -214,6 +287,13 @@ class BotSlack(Slack):
         if not r.get("ok"):
             raise RuntimeError(f"Slack conversations.replies failed: {r.get('error')}")
         return [_msg(m) for m in r["messages"][1:]]
+
+    def message_text(self, ts):
+        r = requests.get(API + "conversations.history", headers={"Authorization": f"Bearer {self.bot_token}"},
+                         params={"channel": self.channel_id, "latest": ts, "inclusive": "true", "limit": 1},
+                         timeout=30).json()
+        msgs = [m for m in r.get("messages") or [] if m.get("ts") == ts]
+        return msgs[0].get("text") if r.get("ok") and msgs else None
 
     def channel_messages(self, oldest):
         params = {"channel": self.channel_id, "limit": 100}
@@ -359,6 +439,23 @@ class ThreadSlack(Slack):
 
     def is_own(self, msg):
         return self.inner.is_own(msg)
+
+    @property
+    def interactive(self):
+        return self.inner.interactive
+
+    @property
+    def bot_user_id(self):
+        return self.inner.bot_user_id
+
+    def post_blocks(self, text, blocks, thread_ts=None):
+        return self.inner.post_blocks(text, blocks, thread_ts=self.root_ts)
+
+    def update(self, ts, text, blocks=None):
+        return self.inner.update(ts, text, blocks)
+
+    def ephemeral(self, user, text, thread_ts=None):
+        return self.inner.ephemeral(user, text, thread_ts=self.root_ts)
 
 
 def from_config(cfg, channel_id: str | None = None) -> Slack:

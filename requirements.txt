@@ -2,3 +2,4 @@ pydantic>=2.7
 requests>=2.31
 python-dotenv>=1.0
 pytest>=8.0
+slack_sdk>=3.33       # Socket Mode: buttons, @mentions and instant events (optional: SLACK_APP_TOKEN)

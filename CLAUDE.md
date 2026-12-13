@@ -12,6 +12,7 @@ README.md has the full design; this file is the short version for Claude session
 - `printloop/design.py` (OpenSCAD or Blender per request, self-review of rendered views; Blender runs
   `blender_harness.py`), `slicer.py` (OrcaSlicer CLI + `profiles/*.json`), `fixer.py`, `detectors.py`
   (Obico + dual rule), `moonraker.py`, `camera.py`, `slack.py` (bot / mcp / webhook backends), `approval.py`
+- `printloop/interactive.py`: Slack Socket Mode (SLACK_APP_TOKEN): approval buttons, revise pop-up, instant events
 - `printloop/power.py`: smart plug (Shelly) so the printer is only on while needed; never off while busy or hot
 - `printer/`: snapshot server that runs ON the printer (`/usr/data/printloop`, port 8090)
 - `scripts/`: `setup-mac.sh`, `install-launchd.sh`, `obico-ml.sh`, `build_orca_profiles.py`
@@ -21,7 +22,7 @@ README.md has the full design; this file is the short version for Claude session
 ```bash
 .venv/bin/python -m pytest -q                       # all tests must pass before restarting the service
 .venv/bin/python -m printloop status | preflight | test-alert | cancel | estop
-.venv/bin/python -m printloop bed-view [--z 60] [--park 219,0] [--lower]   # moves the bed: only with someone watching
+.venv/bin/python -m printloop bed-view [--z 60] [--park 5,220] [--lower]   # moves the bed: only with someone watching
 .venv/bin/python -m printloop run "description" [--image photo.jpg] [--scad file.scad] [--model part.stl]
 .venv/bin/python -m printloop power [on|off]          # smart plug; `off` refuses while busy or the nozzle is hot
 launchctl kickstart -k gui/$(id -u)/com.printloop.serve   # restart the background service after code changes
